@@ -170,6 +170,7 @@ func (s *Server) runDreamerPass(parent context.Context, t *Task, claim db.Dreame
 		code = "model_unavailable"
 		return
 	}
+	cfg = s.withGrokAccess(profile.ID, profile.APIKey, cfg)
 	// Optional consolidation never multiplies a pass through provider retries.
 	cfg.Retry = agent.RetryConfig{ConnectAttempts: -1, EmptyAttempts: -1, StreamAttempts: -1}
 	cfg.MaxTokens = 4096

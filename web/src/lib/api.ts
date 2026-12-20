@@ -1406,6 +1406,7 @@ export const api = {
     base_url?: string;
     proxy?: string;
     api_key?: string; // blank on update keeps the existing key
+    grok_oauth_session?: string; // finished Grok device sign-in; the only way to set a Grok profile secret
     rate_per_second?: number;
     rate_per_minute?: number;
     context_window_k?: number;
@@ -1431,6 +1432,21 @@ export const api = {
     clear_custom_headers?: boolean;
     retry?: LLMRetryOverride; // this profile's retry override; all zeros = follow the global retry policy
   }) => post<{ id: number }>("/llm/profiles", p),
+  grokOAuthDevice: (proxy = "", profile_id?: number) =>
+    post<{
+      session_id: string;
+      user_code: string;
+      verification_uri: string;
+      verification_uri_complete?: string;
+      interval: number;
+      expires_in: number;
+    }>("/llm/grok/device", { proxy, profile_id }),
+  grokOAuthPoll: (session_id: string) =>
+    post<{
+      status: "pending" | "slow_down" | "complete" | "expired" | "denied";
+      email?: string;
+      interval?: number;
+    }>("/llm/grok/poll", { session_id }),
   deleteLLMProfile: (id: string) => del<{ deleted: number }>(`/llm/profiles/${id}`),
   activateLLMProfile: (id: string) => post<{ ok: boolean }>("/llm/profiles/active", { id: Number(id) }),
   // The pool chain's actual order + each profile's breaker state.

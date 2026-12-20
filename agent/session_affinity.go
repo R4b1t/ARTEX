@@ -265,6 +265,12 @@ func (c Config) CachePolicy() (llmpolicy.Policy, error) {
 	if format == FormatBedrockGateway {
 		format = llm.FormatAnthropic
 	}
+	if format == FormatGrokOAuth {
+		format = llm.FormatOpenAI
+		if strings.TrimSpace(base) == "" {
+			base = DefaultGrokBaseURL
+		}
+	}
 	effective := affinityBaseURL(format, base)
 	options := c.Options
 	if options == (llmpolicy.Options{}) {

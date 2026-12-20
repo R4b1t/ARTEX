@@ -113,6 +113,11 @@ type Config struct {
 	RedirectPolicy interface {
 		CheckRedirect(req *http.Request, via []*http.Request) error
 	}
+	// GrokAccess supplies the short-lived Grok access token. An interface rather
+	// than a func field keeps Config comparable: applyLLM shares one provider
+	// only when both loads hold this same pointer. Nil means NewProvider parses
+	// APIKey as a token bundle and refreshes it in memory only.
+	GrokAccess GrokAccess
 }
 
 // RetryConfig holds the retry parameters that travel with one LLM config. The
@@ -159,6 +164,10 @@ const (
 // OpenAI's public endpoint).
 const FormatOllama llm.Format = "ollama"
 const FormatBedrockGateway llm.Format = "bedrock-gateway"
+
+// FormatGrokOAuth is declared in grok_oauth.go. On the wire it is OpenAI Chat
+// Completions against the pinned CLI proxy; the sentinel keeps the subscription
+// token off every other host.
 
 // DefaultOllamaBaseURL is the base of Ollama's OpenAI-compatible endpoint the
 // provider appends /chat/completions to. Must never end up empty: with an
@@ -242,11 +251,12 @@ const defaultOpenAIResponsesModel = "gpt-6.2-sol"
 
 // FromEnv resolves the LLM provider config:
 //
-//	ARTEX_LLM_PROVIDER = anthropic|openai|openai-responses|ollama (default: inferred from keys)
+//	ARTEX_LLM_PROVIDER = anthropic|openai|openai-responses|ollama|bedrock-gateway|grok-oauth (default: inferred from keys)
 //	ARTEX_LLM_MODEL    = model id        (default: per provider)
-//	ARTEX_LLM_BASE_URL = endpoint        (optional; ollama defaults to localhost:11434/v1)
+//	ARTEX_LLM_BASE_URL = endpoint        (optional; ollama defaults to localhost:11434/v1; grok-oauth is pinned)
 //	ARTEX_LLM_PROXY    = proxy URL        (optional; http/https/socks5)
-//	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials (unused for ollama)
+//	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials (unused for ollama and grok-oauth)
+//	ARTEX_GROK_OAUTH_BUNDLE = sealed-style JSON bundle for grok-oauth (refresh is not persisted)
 func FromEnv() (Config, bool) {
 	// Case- and space-insensitive: "Ollama" used to miss every case below and
 	// fall through to anthropic, sending ANTHROPIC_API_KEY to the Ollama base URL.
@@ -303,6 +313,19 @@ func FromEnv() (Config, bool) {
 		if c.BaseURL == "" || c.Model == "" {
 			return Config{}, false
 		}
+	case "grok-oauth":
+		// The bundle is not OPENAI_API_KEY. A rotated refresh token is kept in
+		// memory only: there is no profile row to write it back to.
+		c.Format = FormatGrokOAuth
+		c.APIKey = strings.TrimSpace(os.Getenv("ARTEX_GROK_OAUTH_BUNDLE"))
+		normalized, err := NormalizeGrokBaseURL(c.BaseURL)
+		if err != nil || c.APIKey == "" {
+			return Config{}, false
+		}
+		c.BaseURL = normalized
+		if c.Model == "" {
+			c.Model = DefaultGrokModel
+		}
 	default:
 		c.Format = llm.FormatAnthropic
 		c.APIKey = anthKey
@@ -358,6 +381,16 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		c.Format = FormatBedrockGateway
 		// No public-provider defaults: an absent URL, model or token fails closed.
 		c.BaseURL = strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(c.BaseURL, "/invoke-with-response-stream"), "/invoke"), "/")
+	case "grok-oauth":
+		c.Format = FormatGrokOAuth
+		// A foreign host is left as typed so NewProvider refuses it. An empty
+		// URL becomes the official CLI proxy; it is never OpenAI's endpoint.
+		if normalized, err := NormalizeGrokBaseURL(c.BaseURL); err == nil {
+			c.BaseURL = normalized
+		}
+		if c.Model == "" {
+			c.Model = DefaultGrokModel
+		}
 	default:
 		c.Format = llm.FormatAnthropic
 		// provider appends "/v1/messages".
@@ -380,7 +413,7 @@ func isFalsy(s string) bool {
 }
 
 // Provider returns the short provider name
-// ("anthropic"/"openai"/"openai-responses"/"ollama").
+// ("anthropic"/"openai"/"openai-responses"/"ollama"/"bedrock-gateway"/"grok-oauth").
 func (c Config) Provider() string {
 	switch c.Format {
 	case llm.FormatOpenAI:
@@ -391,6 +424,8 @@ func (c Config) Provider() string {
 		return "ollama"
 	case FormatBedrockGateway:
 		return "bedrock-gateway"
+	case FormatGrokOAuth:
+		return "grok-oauth"
 	}
 	return "anthropic"
 }
@@ -455,6 +490,34 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		if strings.TrimSpace(apiKey) == "" {
 			apiKey = ollamaPlaceholderKey
 		}
+	}
+	if wireFormat == FormatGrokOAuth {
+		normalized, err := NormalizeGrokBaseURL(baseURL)
+		if err != nil {
+			return nil, err
+		}
+		baseURL = normalized
+		if strings.TrimSpace(c.Model) == "" {
+			c.Model = DefaultGrokModel
+		}
+		access := c.GrokAccess
+		if access == nil {
+			access, err = NewGrokAccess(apiKey, nil)
+			if err != nil {
+				return nil, err
+			}
+		}
+		// The server shares one access pointer across loads. Bind on every
+		// build so a proxy edit follows the next refresh.
+		BindGrokProxy(access, c.Proxy)
+		wireFormat = llm.FormatOpenAI
+		// The bundle must not become the SDK bearer. The transport replaces this
+		// placeholder, and only when the host is the official CLI proxy.
+		apiKey = grokPlaceholderKey
+		qt := client.Transport.(quotaAwareTransport)
+		qt.base = &grokOAuthTransport{base: qt.base, access: access}
+		client.Transport = qt
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
 	if wireFormat == FormatBedrockGateway {
 		headers, err := validateBedrockGateway(baseURL, apiKey, c.Model, c.CustomHeaders)
@@ -747,13 +810,19 @@ func ValidateUserAgent(raw string) (string, error) {
 // SSE stream from flooding the log.
 func logTestConnection(c Config, capt *llmrec.Capture) {
 	attempts := capt.Attempts()
-	if c.Format == FormatBedrockGateway {
+	if c.Format == FormatBedrockGateway || c.Format == FormatGrokOAuth {
+		// Status only. A Grok error body can echo a bearer, and a Bedrock body
+		// can echo gateway text the test result already withholds.
+		label := "bedrock-gateway"
+		if c.Format == FormatGrokOAuth {
+			label = "grok-oauth"
+		}
 		if len(attempts) == 0 {
-			slog.Warn("[llm-test] bedrock-gateway: no HTTP request was sent")
+			slog.Warn("[llm-test] " + label + ": no HTTP request was sent")
 			return
 		}
 		for i, a := range attempts {
-			slog.Info("[llm-test] bedrock-gateway attempt", "attempt", i+1, "attempts", len(attempts), "status", a.Status)
+			slog.Info("[llm-test] "+label+" attempt", "attempt", i+1, "attempts", len(attempts), "status", a.Status)
 		}
 		return
 	}

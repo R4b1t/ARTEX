@@ -1,0 +1,119 @@
+# Local WSL override. This checkout is on /mnt/d (a 9p mount of D:), which is
+# mode 0777 and ignores chown/chmod, so the panel isolation self-test
+# crash-loops and Windows sees the published port reset. Named volumes live on
+# Docker's own filesystem, where those permissions stick.
+#
+# The runner must see the same task and audit directories the panel writes.
+# Docker reports a subpath mount's source as the volume root, so the host paths
+# the runner gives worker containers are set explicitly.
+services:
+  artex:
+    # Proton DNS from the WireGuard profile. Docker keeps 127.0.0.11 for
+    # service names and forwards external lookups to this address, which the
+    # host policy routes out wg0.
+    dns:
+      - 10.2.0.1
+    volumes:
+      - data:/app/data
+      - keys:/app/keys
+      - skills:/app/skills
+
+  # Windows Ollama listens on localhost:11434. Mirrored mode reserves that port
+  # on the Linux side, and a container's 127.0.0.1 is not the Windows host.
+  # This process shares the WSL network namespace, listens only on the Docker
+  # bridge addresses at :11435, and forwards to the Windows listener.
+  ollama-bridge:
+    image: artex:local
+    network_mode: host
+    restart: unless-stopped
+    entrypoint: ["python3", "-u", "-c"]
+    command:
+      - |
+        import os, socket, struct, fcntl, threading
+        port = 11435
+        def bridge_addrs():
+            found = []
+            for name in sorted(os.listdir("/sys/class/net")):
+                if name != "docker0" and not name.startswith("br-"):
+                    continue
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    info = fcntl.ioctl(sock.fileno(), 0x8915, struct.pack("256s", name.encode()[:15]))
+                    found.append(socket.inet_ntoa(info[20:24]))
+                except OSError:
+                    pass
+                finally:
+                    sock.close()
+            return found
+        def pump(src, dst):
+            try:
+                while True:
+                    data = src.recv(65536)
+                    if not data:
+                        break
+                    dst.sendall(data)
+            except OSError:
+                pass
+            finally:
+                for end, how in ((src, socket.SHUT_RD), (dst, socket.SHUT_WR)):
+                    try:
+                        end.shutdown(how)
+                    except OSError:
+                        pass
+        def handle(client):
+            try:
+                upstream = socket.create_connection(("127.0.0.1", 11434), timeout=10)
+            except OSError:
+                client.close()
+                return
+            client.settimeout(None)
+            upstream.settimeout(None)
+            threading.Thread(target=pump, args=(upstream, client), daemon=True).start()
+            pump(client, upstream)
+            client.close()
+            upstream.close()
+        def accept_loop(sock):
+            while True:
+                client, _ = sock.accept()
+                threading.Thread(target=handle, args=(client,), daemon=True).start()
+        listeners = []
+        for ip in bridge_addrs():
+            sock = socket.socket()
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((ip, port))
+                sock.listen(64)
+            except OSError as exc:
+                print(f"ollama bridge skip {ip}: {exc}", flush=True)
+                sock.close()
+                continue
+            listeners.append(sock)
+            print(f"ollama bridge listening on {ip}:{port}", flush=True)
+        if not listeners:
+            raise SystemExit("ollama bridge bound no docker bridge address")
+        for sock in listeners[1:]:
+            threading.Thread(target=accept_loop, args=(sock,), daemon=True).start()
+        accept_loop(listeners[0])
+
+  artex-runner:
+    volumes:
+      - type: volume
+        source: data
+        target: /app/data/tasks
+        volume:
+          subpath: tasks
+      - type: volume
+        source: data
+        target: /app/data/egress-audit
+        volume:
+          subpath: egress-audit
+    environment:
+      ARTEX_HOST_WORKSPACE_ROOT: /var/lib/docker/volumes/artex_data/_data/tasks
+      ARTEX_HOST_AUDIT_ROOT: /var/lib/docker/volumes/artex_data/_data/egress-audit
+      # Task egress proxies resolve target names through the tunnel DNS.
+      ARTEX_TASK_DNS: 10.2.0.1
+
+volumes:
+  data:
+  keys:
+  skills:

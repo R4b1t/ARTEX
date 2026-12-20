@@ -133,6 +133,13 @@ type Server struct {
 	llmOn              bool
 	llmProf            string // active LLM profile name (for llmrec tagging)
 
+	// grokMu guards the per-profile token sources and the device-sign-in hub.
+	// grokByProfile values are pointers shared by every Config built from that
+	// row; a func field would make applyLLM's == comparison fail.
+	grokMu        sync.Mutex
+	grokByProfile map[int64]agent.GrokAccess
+	grokDevices   *grokDeviceHub
+
 	// chatBusy guards the per-task main-agent run: the chat handler launches the
 	// agent on the server's background ctx (not the request ctx) and returns
 	// immediately, so a page reload / proxy timeout can't abort a live run. This
@@ -511,6 +518,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	}
 	cfg, ok := configFromProfile(p)
 	s.applyProfileRetry(&cfg, p)
+	cfg = s.withGrokAccess(p.ID, p.APIKey, cfg)
 	if ok {
 		s.cfgMu.Lock()
 		s.llmProf = p.Name
@@ -541,8 +549,8 @@ func configFromProfile(p *db.LLMProfile) (agent.Config, bool) {
 
 // prepareLegacyLLMProfile merges settings omitted by the legacy API without persisting them.
 func (s *Server) prepareLegacyLLMProfile(cfg agent.Config) (*db.LLMProfile, error) {
-	// cfg.Provider() already returns one of the three valid format strings
-	// (anthropic / openai / openai-responses), matching the DB CHECK constraint.
+	// cfg.Provider() returns the stored format. setLLM rejects grok-oauth
+	// before this runs, so the legacy endpoint cannot mint that profile.
 	format := cfg.Provider()
 	var id int64
 	// This legacy endpoint's request body carries no failover/streaming/output-cap params, so the values already stored in the DB are passed back untouched —
@@ -721,6 +729,7 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.CustomHeaders = p.CustomHeaders
 	cfg.Options = p.Options
 	s.applyProfileRetry(&cfg, p)
+	cfg = s.withGrokAccess(p.ID, p.APIKey, cfg)
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		return cfg, false
 	}
@@ -1187,6 +1196,8 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/llm/pool", perm.Authenticated, s.pgLLMPoolStatus)
 	s.handle(mux, "POST /api/llm/pool/reset", perm.Authenticated, s.pgLLMPoolReset)
 	s.handle(mux, "POST /api/llm/models", perm.Authenticated, s.pgListModels)
+	s.handle(mux, "POST /api/llm/grok/device", perm.Authenticated, s.pgGrokDevice)
+	s.handle(mux, "POST /api/llm/grok/poll", perm.Authenticated, s.pgGrokPoll)
 
 	// interception rule management
 	s.handle(mux, "GET /api/intercept/rules", perm.Authenticated, s.interceptListRules)
@@ -1703,6 +1714,10 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		s.cfgMu.Unlock()
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
+	if cfg.Format == agent.FormatGrokOAuth {
+		writeErr(w, 400, "Grok sign-in is saved from a model profile, not this endpoint")
+		return
+	}
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
 	cfg.ReasoningEffort = req.ReasoningEffort
@@ -1842,6 +1857,10 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
+	if cfg.Format == agent.FormatGrokOAuth && strings.TrimSpace(req.APIKey) != "" {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "a pasted API key is not accepted for Grok; use Sign in"})
+		return
+	}
 	// mirror production: send the SAME thinking params so a provider that rejects the
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
 	cfg.ThinkingType = req.ThinkingType
@@ -1919,6 +1938,9 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 				// surrounding whitespace runs fine in conversations (the runtime
 				// path re-trims) but would be sent raw here and fail auth.
 				cfg.APIKey = strings.TrimSpace(stored.APIKey)
+				if cfg.Format == agent.FormatGrokOAuth {
+					cfg = s.withGrokAccess(stored.ID, cfg.APIKey, cfg)
+				}
 			} else {
 				withheld = true
 			}

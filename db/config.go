@@ -205,8 +205,15 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	// through ConfigFrom trims, so store the trimmed form or the raw value
 	// leaks into paths that assign it directly (the llm/test fallback).
 	p.APIKey = strings.TrimSpace(p.APIKey)
-	hint := p.APIKeyHint
-	if len(p.APIKey) >= 4 {
+	// A Grok bundle is a JSON secret. The last four characters would be a piece
+	// of that secret in the hint the UI lists, so the hint is the email the
+	// caller set, or "Grok". Every other format keeps the last-four hint.
+	hint := strings.TrimSpace(p.APIKeyHint)
+	if p.Format == "grok-oauth" {
+		if hint == "" {
+			hint = "Grok"
+		}
+	} else if len(p.APIKey) >= 4 {
 		hint = "…" + p.APIKey[len(p.APIKey)-4:]
 	}
 	key, err := sealSecret(colLLMKey, p.APIKey)
@@ -259,6 +266,35 @@ VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$
 		_, err = d.saveProfilePrices(p.ID, p)
 	}
 	return p.ID, err
+}
+
+// SaveGrokOAuthBundle writes a rotated Grok sign-in without touching the rest
+// of the profile. The row must still be format grok-oauth. bundle is the JSON
+// secret; hint is the email or "Grok", never the token.
+func (d *DB) SaveGrokOAuthBundle(id int64, bundle, hint string) error {
+	bundle = strings.TrimSpace(bundle)
+	if id <= 0 || bundle == "" {
+		return errors.New("grok oauth: nothing to store")
+	}
+	if strings.TrimSpace(hint) == "" {
+		hint = "Grok"
+	}
+	key, err := sealSecret(colLLMKey, bundle)
+	if err != nil {
+		return err
+	}
+	res, err := d.Exec(`UPDATE llm_profiles SET api_key=$1, api_key_hint=$2 WHERE id=$3 AND format='grok-oauth'`, key, strings.TrimSpace(hint), id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return errors.New("grok oauth: profile was not updated")
+	}
+	return nil
 }
 
 // saveProfilePrices writes the cost-ledger columns (kept out of the three main

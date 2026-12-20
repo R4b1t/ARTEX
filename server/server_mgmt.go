@@ -2148,6 +2148,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		SessionRecoveryMode *string `json:"session_recovery_mode"`
 		PromptCacheKeyMode  *string `json:"prompt_cache_key_mode"`
 		APIKey              string  `json:"api_key"`
+		GrokOAuthSession    string  `json:"grok_oauth_session"`
 		CustomHeaders       string  `json:"custom_headers"`
 		ClearCustomHeaders  bool    `json:"clear_custom_headers"`
 		Streaming           *bool   `json:"streaming"`
@@ -2184,9 +2185,40 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.SessionHeaderKey, p.Options = key, opts
-	if p.PromptCacheKeyMode == "session" && p.Format != "openai" && p.Format != "openai-responses" && p.Format != "ollama" {
+	if p.PromptCacheKeyMode == "session" && p.Format != "openai" && p.Format != "openai-responses" && p.Format != "ollama" && p.Format != "grok-oauth" {
 		writeErr(w, 400, "prompt_cache_key requires Chat Completions or Responses")
 		return
+	}
+	var grokSession string
+	if p.Format == "grok-oauth" {
+		// The browser never sends the token bundle. A finished device session is
+		// the only way to set one, and a pasted key is refused.
+		if strings.TrimSpace(p.APIKey) != "" {
+			writeErr(w, 400, "a pasted API key is not accepted for Grok; use Sign in")
+			return
+		}
+		base, err := agent.NormalizeGrokBaseURL(p.BaseURL)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		p.BaseURL = base
+		if strings.TrimSpace(p.Model) == "" {
+			p.Model = agent.DefaultGrokModel
+		}
+		if sid := strings.TrimSpace(body.GrokOAuthSession); sid != "" {
+			bundle, email, err := s.grokDeviceHub().completedBundle(sid)
+			if err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+			p.APIKey = bundle
+			p.APIKeyHint = email
+			grokSession = sid
+		} else if p.ID == 0 {
+			writeErr(w, 400, "sign in with Grok before saving")
+			return
+		}
 	}
 	p.CustomHeaders = body.CustomHeaders
 	p.ClearCustomHeaders = body.ClearCustomHeaders
@@ -2215,6 +2247,10 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// format: a changed route needs the key entered again.
 	if stored != nil && !sameRoute {
 		if strings.TrimSpace(p.APIKey) == "" {
+			if p.Format == "grok-oauth" || stored.Format == "grok-oauth" {
+				writeErr(w, 400, "sign in with Grok again when changing the provider or proxy; the saved sign-in is only used on the route it was saved for")
+				return
+			}
 			if p.Format == "bedrock-gateway" {
 				writeErr(w, 400, "enter the bearer token when changing the Bedrock gateway endpoint or proxy")
 				return
@@ -2306,6 +2342,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	if grokSession != "" {
+		s.grokDeviceHub().discard(grokSession)
+	}
 	// Editing a profile rebuilds any task pinned to it on its next round. Reapply
 	// the active profile too: the global fallback and explicit task chains must
 	// repopulate the same provider-cache entry and therefore share one limiter.
@@ -2372,7 +2411,8 @@ func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.invalidateProfileAgents() // drop cached agents for the removed profile
-	s.llmHealth.Reset(id)       // its breaker state is meaningless now (row is FK-cascaded away)
+	s.dropGrokAccess(id)
+	s.llmHealth.Reset(id) // its breaker state is meaningless now (row is FK-cascaded away)
 	s.restoreTasksAfterProfileDelete(pg)
 	// Cache invalidation also removed the active profile's shared provider entry.
 	// Reapply after task-state sync so the wake-up observes the post-delete chain.
@@ -2951,8 +2991,12 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	provider := strings.TrimSpace(req.Provider)
+	if provider == "grok-oauth" && strings.TrimSpace(req.APIKey) != "" {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "a pasted API key is not accepted for Grok; use Sign in"})
+		return
+	}
 	// Ollama serves its model list keyless on the local server: no key gate.
-	if apiKey == "" && provider != "ollama" {
+	if apiKey == "" && provider != "ollama" && provider != "grok-oauth" {
 		msg := "no API Key provided"
 		if withheld {
 			msg = "no API Key provided: the saved key is only sent over the endpoint and proxy it was saved for; enter the key to list models from a different base URL, provider, or proxy"
@@ -2995,6 +3039,28 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 		b := strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(baseURL, "/chat/completions"), "/responses"), "/")
 		candidates = append(candidates, candidate{b + "/models", bearerHdr()})
+	case "grok-oauth":
+		base, err := agent.NormalizeGrokBaseURL(req.BaseURL)
+		if err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		var access agent.GrokAccess
+		if storedProfile != nil && sameLLMRoute(provider, base, req.Proxy, storedProfile.Format, storedProfile.BaseURL, storedProfile.Proxy) {
+			access = s.grokAccessFor(storedProfile.ID, storedProfile.APIKey, req.Proxy)
+		}
+		if access == nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "sign in with Grok before listing models"})
+			return
+		}
+		tok, err := access.AccessToken(r.Context())
+		if err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "Grok sign-in could not be used"})
+			return
+		}
+		hdr := http.Header{}
+		agent.ApplyGrokHeaders(hdr, tok)
+		candidates = append(candidates, candidate{base + "/models", hdr})
 	case "ollama":
 		// OpenAI-compatible list at {base}/v1/models. Tolerate base URLs with or
 		// without the /v1 suffix (and a full endpoint URL). No auth needed; when a
@@ -3061,6 +3127,10 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		Transport:     transport,
 		Timeout:       30 * time.Second,
 		CheckRedirect: sameOriginModelRedirects{guard: guard}.CheckRedirect,
+	}
+	if provider == "grok-oauth" {
+		// The access token must not be replayed at a redirected host.
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
 
 	// Try each candidate; return the first that yields a non-empty model list.

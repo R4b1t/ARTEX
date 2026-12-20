@@ -90,8 +90,10 @@ const MAX_TOKENS_FIELD_HINTS: Record<string, string> = {
     "Only selectable for the openai format. The Responses API's field name is fixed as max_output_tokens.",
   ),
   ollama: t("Only selectable for the openai format. Ollama's field name is fixed as max_tokens."),
+  "grok-oauth": t("Only selectable for the openai format. Grok uses the Chat Completions field max_tokens."),
 };
 const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1";
+const GROK_OAUTH_BASE_URL = "https://cli-chat-proxy.grok.com/v1";
 const EFFORT_LEVELS: { value: string; label: string }[] = [
   { value: NONE, label: t("Not sent (default)") },
   { value: "low", label: "low" },
@@ -113,6 +115,13 @@ function cooldownText(secs: number) {
 type Health = { label: string; cls: string; hint?: string };
 function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
   if (!p.api_key_hint && p.format !== "ollama") {
+    if (p.format === "grok-oauth") {
+      return {
+        label: t("Not signed in"),
+        cls: "border-muted-foreground/40 text-muted-foreground",
+        hint: t("Sign in with Grok before this profile can be called"),
+      };
+    }
     return {
       label: t("No Key configured"),
       cls: "border-muted-foreground/40 text-muted-foreground",
@@ -359,13 +368,14 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
       profile?.format === "openai" ||
       profile?.format === "openai-responses" ||
       profile?.format === "ollama" ||
-      profile?.format === "bedrock-gateway"
+      profile?.format === "bedrock-gateway" ||
+      profile?.format === "grok-oauth"
         ? profile.format
         : "anthropic",
     // UI-only preset, never stored: re-derived from the saved base URL when a profile reopens.
     compatPreset: openAICompatiblePresetSelected(profile?.format, profile?.base_url),
     model: profile?.model ?? "",
-    baseUrl: profile?.base_url ?? "",
+    baseUrl: profile?.format === "grok-oauth" ? profile.base_url || GROK_OAUTH_BASE_URL : (profile?.base_url ?? ""),
     proxy: profile?.proxy ?? "",
     apiKey: "",
     rps: String(profile?.rate_per_second ?? 0),
@@ -393,6 +403,41 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
     clearCustomHeaders: false,
     retry: profile?.retry ?? ZERO_OVERRIDE,
   };
+}
+
+type GrokSignInState = {
+  sessionId: string;
+  userCode: string;
+  verificationURI: string;
+  verificationURIComplete: string;
+  interval: number;
+  status: "idle" | "starting" | "pending" | "complete" | "expired" | "denied" | "error";
+  email: string;
+  error: string;
+};
+
+const IDLE_GROK: GrokSignInState = {
+  sessionId: "",
+  userCode: "",
+  verificationURI: "",
+  verificationURIComplete: "",
+  interval: 5,
+  status: "idle",
+  email: "",
+  error: "",
+};
+
+// The server already allowlists the link. Check again before rendering it as an href.
+function grokAuthLink(uri: string): string {
+  try {
+    const u = new URL(uri);
+    if (u.protocol !== "https:") return "";
+    const host = u.hostname.toLowerCase();
+    if (host !== "auth.x.ai" && host !== "accounts.x.ai") return "";
+    return u.toString();
+  } catch {
+    return "";
+  }
 }
 
 function ProfileSheet({
@@ -451,6 +496,8 @@ function ProfileSheet({
 
   const setField = (patch: Partial<Omit<ProfileForm, "customHeaders" | "clearCustomHeaders">>) =>
     dispatch({ type: "formFieldChanged", patch });
+  const [grok, setGrok] = React.useState<GrokSignInState>(IDLE_GROK);
+  const profileId = profile ? Number(profile.id) : undefined;
 
   function extraBodyForRequest(): string | null {
     if (format !== "openai-responses") return "{}";
@@ -473,9 +520,8 @@ function ProfileSheet({
       form: profile ? profileFormOf(profile) : (draft.current ?? profileFormOf(null)),
       keyHint: profile?.api_key_hint ?? "",
     });
+    setGrok(IDLE_GROK);
   }, [open, profile]);
-
-  const profileId = profile ? Number(profile.id) : undefined;
   // An old endpoint's model list must never supply limits to a new route or a reopened sheet.
   const route = React.useMemo(
     () => ({
@@ -489,6 +535,56 @@ function ProfileSheet({
   React.useLayoutEffect(() => {
     activeRoute.current = route.id;
   }, [route]);
+
+  React.useEffect(() => {
+    if (!open || grok.status !== "pending" || !grok.sessionId) return;
+    let stop = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      try {
+        const r = await api.grokOAuthPoll(grok.sessionId);
+        if (stop) return;
+        if (r.status === "complete") {
+          setGrok((g) => ({ ...g, status: "complete", email: r.email ?? "" }));
+          return;
+        }
+        if (r.status === "expired" || r.status === "denied") {
+          const status = r.status;
+          setGrok((g) => ({ ...g, status, sessionId: "" }));
+          return;
+        }
+        const wait = Math.max(1, r.interval || grok.interval) * 1000;
+        timer = setTimeout(tick, wait);
+      } catch (e) {
+        if (!stop) setGrok((g) => ({ ...g, status: "error", error: (e as Error).message }));
+      }
+    };
+    timer = setTimeout(tick, Math.max(1, grok.interval) * 1000);
+    return () => {
+      stop = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [open, grok.status, grok.sessionId, grok.interval]);
+
+  async function startGrokSignIn() {
+    if (grok.status === "starting" || grok.status === "pending") return;
+    setGrok({ ...IDLE_GROK, status: "starting" });
+    try {
+      const r = await api.grokOAuthDevice(proxy.trim(), profileId);
+      setGrok({
+        sessionId: r.session_id,
+        userCode: r.user_code,
+        verificationURI: r.verification_uri,
+        verificationURIComplete: r.verification_uri_complete ?? "",
+        interval: Math.max(1, r.interval || 5),
+        status: "pending",
+        email: "",
+        error: "",
+      });
+    } catch (e) {
+      setGrok({ ...IDLE_GROK, status: "error", error: (e as Error).message });
+    }
+  }
 
   // Case-insensitive substring filter, so a provider prefix ("deepseek/") or a
   // fragment ("flash") is enough to narrow a 400-entry list.
@@ -626,6 +722,10 @@ function ProfileSheet({
       toast.error(t("A custom endpoint needs a base URL"));
       return;
     }
+    if (format === "grok-oauth" && grok.status !== "complete" && !keyHint) {
+      toast.error(t("Sign in with Grok before saving"));
+      return;
+    }
     if (saveDisabled) return;
     const requestExtraBody = extraBodyForRequest();
     if (requestExtraBody === null) return;
@@ -634,9 +734,10 @@ function ProfileSheet({
       name: name.trim(),
       format,
       model: model.trim(),
-      base_url: baseUrl.trim(),
+      base_url: format === "grok-oauth" ? GROK_OAUTH_BASE_URL : baseUrl.trim(),
       proxy: proxy.trim(),
-      api_key: apiKey,
+      api_key: format === "grok-oauth" ? "" : apiKey,
+      grok_oauth_session: format === "grok-oauth" && grok.status === "complete" ? grok.sessionId : "",
       rate_per_second: Number(rps) || 0,
       rate_per_minute: Number(rpm) || 0,
       context_window_k: Number(cw) || 0,
@@ -678,6 +779,8 @@ function ProfileSheet({
     baseLabel = "Gateway base URL (required)";
     basePlaceholder = "https://gateway.example.com/bedrock";
     if (keyHint) keyPlaceholder = t("Set ({hint}); leave empty to keep it", { hint: keyHint });
+  } else if (format === "grok-oauth") {
+    baseLabel = t("Base URL");
   } else if (keyHint) {
     keyPlaceholder = t("Set ({hint}); leave empty to keep it", { hint: keyHint });
   }
@@ -749,6 +852,7 @@ function ProfileSheet({
               {t(
                 "Only outbound LLM requests go through this proxy; http/https/socks5 are supported, optionally with credentials (e.g. socks5://user:pass@host:port — URL-encode the password if it contains special characters). Leave empty for no proxy (direct connection).",
               )}
+              {format === "grok-oauth" ? " " + t("Changing the proxy requires signing in again.") : ""}
             </p>
           </div>
 
@@ -1137,10 +1241,18 @@ function ProfileSheet({
                   // The preset is not a wire format: it selects openai and is
                   // remembered only for the placeholder and the hint below.
                   const preset = v === OPENAI_COMPATIBLE_PRESET;
-                  dispatch({
-                    type: "formFieldChanged",
-                    patch: { compatPreset: preset, format: preset ? "openai" : (v as ProfileFormat) },
-                  });
+                  const next = (preset ? "openai" : v) as ProfileFormat;
+                  const patch: Partial<Omit<ProfileForm, "customHeaders" | "clearCustomHeaders">> = {
+                    compatPreset: preset,
+                    format: next,
+                  };
+                  if (next === "grok-oauth") {
+                    patch.baseUrl = GROK_OAUTH_BASE_URL;
+                    patch.apiKey = "";
+                    if (!model.trim()) patch.model = "grok-4.7";
+                    setGrok(IDLE_GROK);
+                  }
+                  dispatch({ type: "formFieldChanged", patch });
                 }}
               >
                 <SelectTrigger id="p-format">
@@ -1153,6 +1265,7 @@ function ProfileSheet({
                   <SelectItem value={OPENAI_COMPATIBLE_PRESET}>Custom OpenAI-compatible</SelectItem>
                   <SelectItem value="ollama">{t("Ollama (local, no key needed)")}</SelectItem>
                   <SelectItem value="bedrock-gateway">Bedrock gateway</SelectItem>
+                  <SelectItem value="grok-oauth">{t("Grok (subscription sign-in)")}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -1164,7 +1277,7 @@ function ProfileSheet({
               <Input
                 id="p-model"
                 className="font-mono"
-                placeholder={format === "ollama" ? "llama3.2" : "claude-opus-4-8"}
+                placeholder={format === "ollama" ? "llama3.2" : format === "grok-oauth" ? "grok-4.7" : "claude-opus-4-8"}
                 value={model}
                 onChange={(e) => dispatch({ type: "formFieldChanged", patch: { model: e.target.value } })}
               />
@@ -1233,9 +1346,17 @@ function ProfileSheet({
               id="p-base-url"
               className="font-mono"
               placeholder={basePlaceholder}
-              value={baseUrl}
+              value={format === "grok-oauth" ? GROK_OAUTH_BASE_URL : baseUrl}
+              readOnly={format === "grok-oauth"}
               onChange={(e) => dispatch({ type: "formFieldChanged", patch: { baseUrl: e.target.value } })}
             />
+            {format === "grok-oauth" && (
+              <p className="text-muted-foreground text-xs">
+                {t(
+                  "Pinned to the official Grok CLI proxy. The sign-in uses your Grok subscription, not API credits, and the consent page says Grok Build.",
+                )}
+              </p>
+            )}
             {(() => {
               const suggestedUrl = suggestedBaseUrlFor(state.form);
               if (!suggestedUrl) return null;
@@ -1260,23 +1381,71 @@ function ProfileSheet({
             )}
           </div>
 
-          <div className="grid gap-2">
-            <Label htmlFor="p-api-key">{keyLabel}</Label>
-            <Input
-              id="p-api-key"
-              type="password"
-              placeholder={keyPlaceholder}
-              value={apiKey}
-              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { apiKey: e.target.value } })}
-              // A masked field with no autocomplete hint looks like this site's
-              // login password: password managers fill it and Save persists the
-              // wrong secret over the stored key. new-password keeps them out.
-              autoComplete="new-password"
-              spellCheck={false}
-              data-1p-ignore="true"
-              data-lpignore="true"
-            />
-          </div>
+          {format === "grok-oauth" ? (
+            <div className="grid gap-2">
+              <Label>{t("Grok sign-in")}</Label>
+              <p className="text-muted-foreground text-xs">
+                {t(
+                  "Uses your Grok subscription through the official CLI proxy. This does not spend API credits. The consent page says Grok Build.",
+                )}
+              </p>
+              {keyHint && grok.status !== "complete" && (
+                <p className="text-xs">{t("Signed in ({hint}). Sign in again to replace.", { hint: keyHint })}</p>
+              )}
+              {grok.status === "complete" && (
+                <p className="text-xs">
+                  {t("Signed in ({hint}). Save the profile to keep it.", { hint: grok.email || t("Grok") })}
+                </p>
+              )}
+              {(grok.status === "pending" || grok.status === "starting") && grok.userCode && (
+                <div className="rounded-md border p-3">
+                  <p className="font-mono text-lg tracking-widest">{grok.userCode}</p>
+                  {grokAuthLink(grok.verificationURIComplete || grok.verificationURI) && (
+                    <a
+                      className="text-sm underline"
+                      href={grokAuthLink(grok.verificationURIComplete || grok.verificationURI)}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {t("Open the Grok sign-in page")}
+                    </a>
+                  )}
+                </div>
+              )}
+              {grok.status === "expired" && (
+                <p className="text-destructive text-xs">{t("That sign-in expired. Start again.")}</p>
+              )}
+              {grok.status === "denied" && <p className="text-destructive text-xs">{t("The sign-in was denied.")}</p>}
+              {grok.status === "error" && grok.error && <p className="text-destructive text-xs">{grok.error}</p>}
+              <Button
+                type="button"
+                variant="outline"
+                disabled={grok.status === "starting" || grok.status === "pending"}
+                onClick={startGrokSignIn}
+              >
+                {grok.status === "starting" || grok.status === "pending" ? <Loader2Icon className="animate-spin" /> : null}
+                {grok.status === "pending" ? t("Waiting for approval") : t("Sign in with Grok")}
+              </Button>
+            </div>
+          ) : (
+            <div className="grid gap-2">
+              <Label htmlFor="p-api-key">{keyLabel}</Label>
+              <Input
+                id="p-api-key"
+                type="password"
+                placeholder={keyPlaceholder}
+                value={apiKey}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { apiKey: e.target.value } })}
+                // A masked field with no autocomplete hint looks like this site's
+                // login password: password managers fill it and Save persists the
+                // wrong secret over the stored key. new-password keeps them out.
+                autoComplete="new-password"
+                spellCheck={false}
+                data-1p-ignore="true"
+                data-lpignore="true"
+              />
+            </div>
+          )}
 
           {advancedSettings}
         </div>
